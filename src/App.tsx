@@ -10,7 +10,6 @@ import { TradeChat } from './components/TradeChat'
 import { WalletTab } from './wallet/WalletTab'
 import { SplashScreen } from './components/SplashScreen'
 import { OnboardingFlow } from './components/OnboardingFlow'
-import { DemoSeedBanner } from './components/DemoSeedBanner'
 import { MarketScreen } from './components/MarketScreen'
 import { FundsScreen } from './components/FundsScreen'
 import { SendScreen } from './components/SendScreen'
@@ -18,6 +17,7 @@ import { useAuth } from './auth/AuthContext'
 import PinGate from './components/PinGate'
 import { ProfileScreen } from './components/ProfileScreen'
 import { useTradeNotifications } from './hooks/useTradeNotifications'
+import { usePresence } from './hooks/usePresence'
 import { useWalletLink } from './hooks/useWalletLink'
 import type { CountryDef, TraderProfile } from './contracts/peetopee'
 import { AdminKyc } from './components/AdminKyc'
@@ -99,6 +99,7 @@ function MainApp() {
   const { wallet } = useAppWallet()
   useIncomingFunds(wallet?.address, wallet?.fundsAddress) // "You received USDC" alerts
   useEffect(() => { initNotifications() }, [])
+  usePresence(address) // registered traders show as "Online now" while the app is open
 
   const [chatOpen, setChatOpen] = useState(false)
   // The chat for the trade on screen: polled while you look at the trade, even with the chat closed.
@@ -120,6 +121,23 @@ function MainApp() {
     setScreen({ id: 'trade', tradeId })
     setTab('market')
   }
+
+  // Links from alerts: /#trade=12 opens that trade (also sent by the service worker when the app is open).
+  useEffect(() => {
+    const open = (hash: string) => {
+      const m = hash.match(/#trade=(\d+)/)
+      if (!m) return
+      goToTrade(BigInt(m[1]))
+      history.replaceState(null, '', window.location.pathname)
+    }
+    open(window.location.hash)
+    const onHash = () => open(window.location.hash)
+    const onMsg = (e: MessageEvent) => { if (e.data?.type === 'ptp-open') open(new URL(e.data.url, location.href).hash) }
+    window.addEventListener('hashchange', onHash)
+    navigator.serviceWorker?.addEventListener('message', onMsg)
+    return () => { window.removeEventListener('hashchange', onHash); navigator.serviceWorker?.removeEventListener('message', onMsg) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   function openTraders(country: CountryDef) {
     setScreen({ id: 'traders', country })
@@ -146,12 +164,8 @@ function MainApp() {
                     onPayBank={() => naira.address ? openSend('bank') : setScreen({ id: 'paybank' })}
                     onSendById={() => openSend('usdc')}
                     onPayBills={naira.address ? () => openSend('bills') : undefined}
-                    onStartTrade={(vendor, country) => {
-                      // Find the matching onchain trader profile or fall back to demo flow
-                      setScreen({ id: 'traders', country })
-                    }}
+                    onSelectCountry={country => setScreen({ id: 'traders', country })}
                   />
-                  <DemoSeedBanner />
                 </>
               )}
               {screen.id === 'traders' && (

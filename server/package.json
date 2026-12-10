@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@noble/curves": "2.4.0",
-    "@noble/hashes": "2.4.0"
+    "@noble/hashes": "2.4.0",
+    "web-push": "3.6.7"
   }
 }

@@ -6,8 +6,8 @@ import { Database } from 'bun:sqlite'
 import { secp256k1 } from '@noble/curves/secp256k1.js'
 import { keccak_256 } from '@noble/hashes/sha3.js'
 import {
-  createApi, decodeGetTrade, RpcError, keccakHex, normalizeContact, recoverPersonalSign, walletLinkMessage,
-  type RpcFn, type SendCodeFn,
+  createApi, decodeGetTrade, RpcError, keccakHex, matchBankCode, normalizeContact, recoverPersonalSign, walletLinkMessage,
+  type PushPayload, type RpcFn, type SendCodeFn,
 } from './api'
 
 const enc = new TextEncoder()
@@ -679,5 +679,124 @@ describe('prices relay', () => {
   test('502 when CoinGecko is down and nothing is cached', async () => {
     setup({ fetchPrices: async () => { throw new Error('down') } })
     expect((await call('GET', '/prices')).status).toBe(502)
+  })
+})
+
+// ── real-time trading: presence, alerts, deadline, account name check ─────
+
+describe('real-time trading', () => {
+  const details = 'Bank: OPay\nAccount number: 8012345678\nAccount name: ALICE ADE'
+  let pushes: { to: string; payload: PushPayload }[]
+  let clock: number
+
+  async function world(status = 0) {
+    pushes = []
+    clock = 1_700_000_000_000
+    setup({
+      now: () => clock,
+      vapidPublicKey: 'BPUBLICKEY',
+      push: async (sub, payload) => {
+        if (String(sub.endpoint).includes('gone')) return 'gone'
+        pushes.push({ to: String(sub.endpoint), payload }); return 'ok'
+      },
+      resolveAccount: async (bank, acct) => (bank === 'OPay' && acct === '8012345678' ? 'ALICE ADE' : null),
+    })
+    const seller = await signUp('a@b.co', 'Alice', '@alice')
+    await link(seller.token, seller.ptpId, aliceFunds, 'funds')
+    const trader = await signUp('b@b.co', 'Bob', '@bob')
+    await link(trader.token, trader.ptpId, bob, 'funds')
+    chainTrades.set(7n, encodeTrade({ id: 7n, seller: aliceFunds.address, trader: bob.address, bankDetails: keccakHex(details), status }))
+    const sub = (name: string) => ({ subscription: { endpoint: `https://push.example/${name}`, keys: { p256dh: 'k', auth: 'a' } } })
+    expect((await call('POST', '/push/subscribe', sub('bob-phone'), auth(trader.token))).status).toBe(200)
+    expect((await call('POST', '/push/subscribe', sub('alice-phone'), auth(seller.token))).status).toBe(200)
+    return { seller, trader }
+  }
+
+  test('trader cards show handle and online status; presence expires', async () => {
+    const { trader } = await world()
+    const before = await call('GET', `/traders?addresses=${bob.address},${mallory.address}`)
+    expect(before.body.traders[bob.address].ptpId).toBe('@bob')
+    expect(before.body.traders[bob.address].online).toBe(false)
+    expect(before.body.traders[mallory.address].ptpId).toBeNull()
+    expect((await call('POST', '/presence')).status).toBe(401)
+    await call('POST', '/presence', undefined, auth(trader.token))
+    expect((await call('GET', `/traders?addresses=${bob.address}`)).body.traders[bob.address].online).toBe(true)
+    clock += 4 * 60_000
+    expect((await call('GET', `/traders?addresses=${bob.address}`)).body.traders[bob.address].online).toBe(false)
+  })
+
+  test('a new order alerts the trader once, with the deadline', async () => {
+    const { seller } = await world()
+    expect((await call('GET', '/push/key')).body.publicKey).toBe('BPUBLICKEY')
+    await call('POST', '/trade-details', { tradeId: '7', details }, auth(seller.token))
+    await call('POST', '/trade-details', { tradeId: '7', details }, auth(seller.token))
+    await Bun.sleep(0)
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0].to).toContain('bob-phone')
+    expect(pushes[0].payload.title).toContain('within 15 min')
+    expect(pushes[0].payload.title).toContain('16,000')
+    expect(pushes[0].payload.url).toBe('/#trade=7')
+  })
+
+  test('chat messages alert the other side', async () => {
+    const { trader } = await world()
+    await call('POST', '/trade-chat', { tradeId: '7', text: 'Paid to your OPay' }, auth(trader.token))
+    await Bun.sleep(0)
+    expect(pushes.map(p => p.to)).toEqual(['https://push.example/alice-phone'])
+    expect(pushes[0].payload.body).toBe('Paid to your OPay')
+  })
+
+  test('trade nudges are read from the chain and sent once', async () => {
+    const { seller, trader } = await world(1) // FiatSent
+    expect((await call('POST', '/trade-nudge', { tradeId: '7' }, auth(trader.token))).body.sent).toBe(1)
+    expect((await call('POST', '/trade-nudge', { tradeId: '7' }, auth(trader.token))).body.sent).toBe(0)
+    expect(pushes[0].to).toContain('alice-phone')
+    expect(pushes[0].payload.title).toBe('Trader says they paid you')
+    const stranger = await signUp('m@b.co', 'Mallory', '@mallory')
+    expect((await call('POST', '/trade-nudge', { tradeId: '7' }, auth(stranger.token))).status).toBe(403)
+    void seller
+  })
+
+  test('the seller can tell a late trader, only after the payment window', async () => {
+    const { seller, trader } = await world(0)
+    // created at t=1s in the fake chain, so the window has long passed
+    expect((await call('POST', '/trade-nudge', { tradeId: '7', event: 'late' }, auth(trader.token))).body.sent).toBe(0)
+    expect((await call('POST', '/trade-nudge', { tradeId: '7', event: 'late' }, auth(seller.token))).body.sent).toBe(1)
+    expect(pushes[0].payload.title).toContain("You're late")
+  })
+
+  test('dropped subscriptions are removed', async () => {
+    const { seller, trader } = await world()
+    await call('POST', '/push/subscribe', { subscription: { endpoint: 'https://push.example/gone', keys: { p256dh: 'k', auth: 'a' } } }, auth(trader.token))
+    await call('POST', '/trade-details', { tradeId: '7', details }, auth(seller.token))
+    await Bun.sleep(0)
+    expect(pushes).toHaveLength(1)
+    expect((await call('POST', '/push/subscribe', { subscription: { endpoint: 'http://x', keys: {} } }, auth(trader.token))).status).toBe(400)
+  })
+
+  test('account name check', async () => {
+    const { seller } = await world()
+    const ok = await call('POST', '/bank/resolve', { bank: 'OPay', accountNumber: '8012345678' }, auth(seller.token))
+    expect(ok.body).toEqual({ ok: true, available: true, accountName: 'ALICE ADE' })
+    expect((await call('POST', '/bank/resolve', { bank: 'OPay', accountNumber: '8000000000' }, auth(seller.token))).status).toBe(404)
+    expect((await call('POST', '/bank/resolve', { bank: 'OPay', accountNumber: '123' }, auth(seller.token))).status).toBe(400)
+    expect((await call('POST', '/bank/resolve', { bank: 'OPay', accountNumber: '8012345678', countryCode: 'GH' }, auth(seller.token))).body.available).toBe(false)
+    expect((await call('POST', '/bank/resolve', { bank: 'OPay', accountNumber: '8012345678' })).status).toBe(401)
+    const cfg = await call('GET', '/config')
+    expect(cfg.body).toMatchObject({ paymentWindowMin: 15, bankNameCheck: true, pushAlerts: true })
+  })
+
+  test('bank names match Paystack codes', () => {
+    const list = [
+      { name: 'Guaranty Trust Bank', code: '058' }, { name: 'United Bank For Africa', code: '033' },
+      { name: 'OPay Digital Services Limited (OPay)', code: '999992' }, { name: 'Access Bank', code: '044' },
+      { name: 'Access Bank (Diamond)', code: '063' }, { name: 'Wema Bank', code: '035' },
+    ]
+    expect(matchBankCode('GTBank', list)).toBe('058')
+    expect(matchBankCode('UBA', list)).toBe('033')
+    expect(matchBankCode('OPay', list)).toBe('999992')
+    expect(matchBankCode('Access Bank', list)).toBe('044')
+    expect(matchBankCode('Wema Bank (ALAT)', list)).toBe('035')
+    expect(matchBankCode('Unknown MFB', list)).toBeNull()
   })
 })

@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { useAccount, useReadContract, useWriteContract, useWaitForTransactionReceipt, useSwitchChain } from 'wagmi'
-import { CheckCircle2, Clock, AlertTriangle, MessageCircle, Loader2, ArrowLeft, Star } from 'lucide-react'
+import { CheckCircle2, Clock, AlertTriangle, MessageCircle, Loader2, ArrowLeft, Star, Timer, BellRing } from 'lucide-react'
 import {
   PEETOPEE_ESCROW,
   ARC_TESTNET_CHAIN_ID,
@@ -13,6 +13,8 @@ import {
 import { Amount, usdcDecimalsFor } from '../onchain-money'
 import { TradeBankDetails } from './TradeBankDetails'
 import { DisputeEvidence } from './DisputeEvidence'
+import { apiTradeNudge } from '../auth/ptpApi'
+import { usePaymentWindowMin } from '../hooks/useServerConfig'
 
 interface Props {
   tradeId: bigint
@@ -45,7 +47,17 @@ export function TradeStatusScreen({ tradeId, onBack }: Props) {
 
   const usdcFmt = trade ? Amount.fromRaw(trade.usdcAmount, usdcDecimalsFor(ARC_TESTNET_CHAIN_ID)).toFixed(2) : '...'
 
-  const [nowSec] = useState(() => Math.floor(performance.timeOrigin / 1000 + performance.now() / 1000))
+  // Ticks every second so the payment countdown is live.
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
+  useEffect(() => {
+    const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000)
+    return () => clearInterval(t)
+  }, [])
+  const windowMin = usePaymentWindowMin()
+  const payDeadline = trade ? Number(trade.createdAt) + windowMin * 60 : 0
+  const payLeft = trade && status === TS.Created ? Math.max(0, payDeadline - nowSec) : 0
+  const payLate = !!trade && status === TS.Created && payLeft === 0
+  const [reminded, setReminded] = useState(false)
   const timeLeft = trade && status === TS.Created
     ? Math.max(0, Number(trade.createdAt) + 86400 - nowSec)
     : 0
@@ -54,15 +66,15 @@ export function TradeStatusScreen({ tradeId, onBack }: Props) {
 
   // Mark fiat sent (trader)
   const { writeContract: markFiatSent, data: markTxHash, isPending: markPending } = useWriteContract()
-  const { isLoading: markConfirming } = useWaitForTransactionReceipt({ hash: markTxHash })
+  const { isLoading: markConfirming, isSuccess: markDone } = useWaitForTransactionReceipt({ hash: markTxHash })
 
   // Confirm received (seller)
   const { writeContract: confirmReceived, data: confirmTxHash, isPending: confirmPending } = useWriteContract()
-  const { isLoading: confirmConfirming } = useWaitForTransactionReceipt({ hash: confirmTxHash })
+  const { isLoading: confirmConfirming, isSuccess: confirmDone } = useWaitForTransactionReceipt({ hash: confirmTxHash })
 
   // Open dispute
   const { writeContract: openDispute, data: disputeTxHash, isPending: disputePending } = useWriteContract()
-  const { isLoading: disputeConfirming } = useWaitForTransactionReceipt({ hash: disputeTxHash })
+  const { isLoading: disputeConfirming, isSuccess: disputeDone } = useWaitForTransactionReceipt({ hash: disputeTxHash })
 
   // Cancel trade (seller, after expiry)
   const { writeContract: cancelTrade, data: cancelTxHash, isPending: cancelPending } = useWriteContract()
@@ -70,11 +82,16 @@ export function TradeStatusScreen({ tradeId, onBack }: Props) {
 
   // V2: trader claims after the seller's confirm window passes
   const { writeContract: claimTrade, data: claimTxHash, isPending: claimPending } = useWriteContract()
-  const { isLoading: claimConfirming } = useWaitForTransactionReceipt({ hash: claimTxHash })
+  const { isLoading: claimConfirming, isSuccess: claimDone } = useWaitForTransactionReceipt({ hash: claimTxHash })
 
   // Rate trader
   const { writeContract: rateTrader, data: rateTxHash, isPending: ratePending } = useWriteContract()
   const { isLoading: rateConfirming } = useWaitForTransactionReceipt({ hash: rateTxHash })
+
+  // After our own change lands on-chain, the server checks it and alerts the other side.
+  useEffect(() => {
+    if (markDone || confirmDone || disputeDone || claimDone) void apiTradeNudge(tradeId)
+  }, [markDone, confirmDone, disputeDone, claimDone, tradeId])
 
   // Refetch after any tx confirmation
   useEffect(() => { void refetch() }, [refetch, markTxHash, confirmTxHash, disputeTxHash, cancelTxHash, rateTxHash, claimTxHash])
@@ -184,12 +201,57 @@ export function TradeStatusScreen({ tradeId, onBack }: Props) {
         </div>
       )}
 
+      {/* Payment deadline: the trader has a few minutes to pay */}
+      {status === TS.Created && (isSeller || isTrader) && !payLate && (
+        <div className="mb-4 rounded-2xl p-4 flex items-center gap-3"
+          style={{ background: payLeft < 300 ? 'rgba(217,119,6,0.08)' : 'var(--surface-strong)', border: `1px solid ${payLeft < 300 ? 'rgba(217,119,6,0.3)' : 'var(--border)'}` }}>
+          <Timer className="size-6 shrink-0" style={{ color: payLeft < 300 ? '#d97706' : 'var(--accent)' }} />
+          <div className="flex-1">
+            <div className="text-xs" style={{ color: 'var(--muted)' }}>{isTrader ? 'Pay the seller within' : 'The trader must pay you within'}</div>
+            <div className="display text-2xl font-bold tabular-nums" style={{ color: 'var(--ink)' }}>
+              {String(Math.floor(payLeft / 60)).padStart(2, '0')}:{String(payLeft % 60).padStart(2, '0')}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Trader missed the payment window */}
+      {payLate && isSeller && (
+        <div className="mb-4 rounded-2xl p-4" style={{ background: 'rgba(217,119,6,0.08)', border: '1px solid rgba(217,119,6,0.3)' }}>
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="size-5 shrink-0 mt-0.5" style={{ color: '#d97706' }} />
+            <div>
+              <p className="text-sm font-semibold" style={{ color: 'var(--ink)' }}>The trader missed the {windowMin}-minute window</p>
+              <p className="text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
+                Your USDC is still safe in escrow. Remind them, or ask for a refund: an admin checks the trade and returns your USDC.
+              </p>
+            </div>
+          </div>
+          <button
+            disabled={reminded}
+            onClick={() => { setReminded(true); void apiTradeNudge(tradeId, 'late') }}
+            className="mt-3 w-full rounded-xl py-2.5 text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
+            style={{ background: 'var(--surface-strong)', border: '1px solid var(--border)', color: 'var(--ink)' }}
+          >
+            <BellRing className="size-4" /> {reminded ? 'Reminder sent' : 'Remind the trader'}
+          </button>
+        </div>
+      )}
+      {payLate && isTrader && (
+        <div className="mb-4 flex items-start gap-2 rounded-2xl p-4" style={{ background: 'rgba(186,43,76,0.06)', border: '1px solid rgba(186,43,76,0.2)' }}>
+          <AlertTriangle className="size-5 shrink-0 mt-0.5" style={{ color: 'var(--danger)' }} />
+          <p className="text-xs" style={{ color: 'var(--ink)' }}>
+            You're past the {windowMin}-minute payment window. Pay now and mark it sent, or the seller can ask for a refund.
+          </p>
+        </div>
+      )}
+
       {/* Timer */}
-      {status === TS.Created && timeLeft > 0 && (
+      {status === TS.Created && timeLeft > 0 && payLate && (
         <div className="mb-4 flex items-center gap-2 rounded-xl px-3 py-2.5" style={{ background: 'var(--surface-muted)' }}>
           <Clock className="size-4" style={{ color: 'var(--muted)' }} />
           <span className="text-xs" style={{ color: 'var(--muted)' }}>
-            Trader has {hoursLeft}h {minsLeft}m to mark fiat sent
+            Automatic refund unlocks in {hoursLeft}h {minsLeft}m if the trader never marks it sent
           </span>
         </div>
       )}
@@ -209,7 +271,7 @@ export function TradeStatusScreen({ tradeId, onBack }: Props) {
         {/* Trader: mark fiat sent */}
         {isTrader && status === TS.Created && (
           <ActionButton
-            label="Mark Fiat Sent"
+            label="I've paid: mark as sent"
             pending={markPending || markConfirming}
             onClick={() => doAction(() => markFiatSent({ ...PEETOPEE_ESCROW, functionName: 'markFiatSent', args: [tradeId] }))}
             description="Confirm you have sent the local currency to the bank account shown above."
@@ -259,10 +321,12 @@ export function TradeStatusScreen({ tradeId, onBack }: Props) {
         {/* Either party: open dispute */}
         {(isSeller || isTrader) && (status === TS.Created || status === TS.FiatSent) && (
           <ActionButton
-            label="Open Dispute"
+            label={payLate && isSeller ? 'Ask for a refund' : 'Open Dispute'}
             pending={disputePending || disputeConfirming}
             onClick={() => doAction(() => openDispute({ ...PEETOPEE_ESCROW, functionName: 'openDispute', args: [tradeId] }))}
-            description="If something went wrong, open a dispute. An admin will review and resolve."
+            description={payLate && isSeller
+              ? 'Opens a dispute. An admin sees the trader missed the deadline and returns your USDC.'
+              : 'If something went wrong, open a dispute. An admin will review and resolve.'}
             danger
           />
         )}
