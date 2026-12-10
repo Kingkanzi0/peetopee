@@ -2,11 +2,12 @@
  * Notifications — in-app toasts plus phone/desktop notifications.
  *
  * System notifications go through the service worker (public/sw.js) because
- * Android Chrome doesn't allow `new Notification()` from a page. They show while
- * Peetopee is open or in the background; alerts when the app is fully closed
- * would need Web Push from the server (a later step).
+ * Android Chrome doesn't allow `new Notification()` from a page. Alerts when the
+ * app is closed (new orders, chat, trade updates) come by Web Push: the browser's
+ * push subscription is registered with the server (`/push/subscribe`).
  */
 import { toast } from 'sonner'
+import { apiPushKey, apiPushSubscribe, getSessionToken } from '../auth/ptpApi'
 
 const PREF_KEY = 'ptp_notify_enabled'
 let swReg: Promise<ServiceWorkerRegistration | null> | null = null
@@ -37,7 +38,39 @@ export async function enableNotifications(): Promise<NotifyStatus> {
   if (result !== 'granted') return result === 'denied' ? 'blocked' : 'off'
   try { localStorage.setItem(PREF_KEY, '1') } catch { /* ignore */ }
   await registerSw()
+  void subscribePush()
   return 'on'
+}
+
+function urlB64ToBytes(b64: string) {
+  const s = atob((b64 + '='.repeat((4 - (b64.length % 4)) % 4)).replace(/-/g, '+').replace(/_/g, '/'))
+  return Uint8Array.from(s, c => c.charCodeAt(0))
+}
+
+/**
+ * Register this browser for alerts while Peetopee is closed. Safe to call often:
+ * the browser keeps one subscription and the server keeps one row per subscription.
+ */
+export async function subscribePush(): Promise<boolean> {
+  try {
+    if (notifyStatus() !== 'on' || !getSessionToken() || !('PushManager' in window)) return false
+    const reg = await registerSw()
+    if (!reg) return false
+    const key = await apiPushKey()
+    if (!key) return false
+    let sub = await reg.pushManager.getSubscription()
+    // A subscription made with an older server key can't receive our pushes.
+    const current = sub?.options.applicationServerKey
+    if (sub && current && btoa(String.fromCharCode(...new Uint8Array(current))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') !== key) {
+      await sub.unsubscribe()
+      sub = null
+    }
+    sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToBytes(key) })
+    await apiPushSubscribe(sub.toJSON())
+    return true
+  } catch {
+    return false
+  }
 }
 
 export function disableNotifications() {
@@ -46,7 +79,7 @@ export function disableNotifications() {
 
 /** Register the service worker on start if notifications are already allowed. */
 export function initNotifications() {
-  if (notifyStatus() === 'on') void registerSw()
+  if (notifyStatus() === 'on') { void registerSw(); void subscribePush() }
 }
 
 /** In-app toast always; a system notification too when switched on. */

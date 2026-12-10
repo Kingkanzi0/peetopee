@@ -1,3 +1,5 @@
+import { NotifyPrompt } from './NotifyPrompt'
+import { usePaymentWindowMin } from '../hooks/useServerConfig'
 import { useState } from 'react'
 import { useEffect } from 'react'
 import { useAccount, useReadContract, useWriteContract, useWaitForTransactionReceipt } from 'wagmi'
@@ -26,6 +28,7 @@ interface Props {
 
 export function TraderDashboard({ onTradeClick, openRegister, onRegisterOpened, onOpenWallet }: Props) {
   const { address } = useAccount() // your Funds account (built-in wallet)
+  const windowMin = usePaymentWindowMin()
 
   const [_tab, setTab] = useState<'orders' | 'register'>('orders')
   // If parent requests register view, honour it; otherwise use local state
@@ -74,6 +77,11 @@ export function TraderDashboard({ onTradeClick, openRegister, onRegisterOpened, 
   return (
     <div className="mx-auto max-w-lg px-4 py-4">
       <h2 className="display mb-4 text-2xl font-bold" style={{ color: 'var(--ink)' }}>Trader Dashboard</h2>
+
+      {isRegistered && (
+        <NotifyPrompt dismissable={false}
+          text={`Turn on order alerts. Sellers need you to pay within ${windowMin} minutes, and alerts reach your phone even when Peetopee is closed.`} />
+      )}
 
       {IS_ESCROW_V2 && isRegistered && profile && (
         <TraderBond profile={profile} onChanged={() => { void refetchProfile() }} />

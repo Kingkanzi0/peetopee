@@ -33,6 +33,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { secp256k1 } from '@noble/curves/secp256k1.js'
 import { keccak_256 } from '@noble/hashes/sha3.js'
+import webpush from 'web-push'
 
 // ── constants ───────────────────────────────────────────────────────────────
 
@@ -174,6 +175,12 @@ export interface OnchainTrade {
   trader: string
   bankDetails: string
   status: number
+  /** USDC, 6 decimals */
+  usdcAmount?: bigint
+  /** local currency, 6 decimals */
+  localAmount?: bigint
+  /** unix seconds */
+  createdAt?: number
 }
 
 const GET_TRADE_SELECTOR = keccakHex('getTrade(uint256)').slice(0, 10)
@@ -193,7 +200,10 @@ export function decodeGetTrade(hex: string): OnchainTrade | null {
   const lenIdx = base + strOffset
   const len = Number(num(lenIdx))
   const strHex = h.slice((lenIdx + 1) * 64, (lenIdx + 1) * 64 + len * 2)
-  return { tradeId, seller, trader, status, bankDetails: dec.decode(hexToBytes(strHex)) }
+  return {
+    tradeId, seller, trader, status, bankDetails: dec.decode(hexToBytes(strHex)),
+    usdcAmount: num(base + 3), localAmount: num(base + 4), createdAt: Number(num(base + 7)),
+  }
 }
 
 export interface OnchainPayout {
@@ -270,6 +280,83 @@ function resendSender(apiKey: string, from: string): SendCodeFn {
   }
 }
 
+// ── push notifications (Web Push) ───────────────────────────────────────────
+
+export interface PushPayload { title: string; body: string; url?: string; tag?: string }
+/** Sends one push; resolves to 'gone' when the browser has dropped the subscription. */
+export type PushFn = (subscription: Json, payload: PushPayload) => Promise<'ok' | 'gone'>
+
+/** VAPID keys from the env, else generated once and kept next to the database. */
+function loadVapidKeys(dbPath: string | undefined): { publicKey: string; privateKey: string } {
+  const env = process.env
+  if (env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY) return { publicKey: env.VAPID_PUBLIC_KEY, privateKey: env.VAPID_PRIVATE_KEY }
+  if (!dbPath || dbPath === ':memory:') return webpush.generateVAPIDKeys()
+  const file = join(dirname(dbPath), 'vapid.json')
+  if (existsSync(file)) return JSON.parse(readFileSync(file, 'utf8'))
+  const keys = webpush.generateVAPIDKeys()
+  writeFileSync(file, JSON.stringify(keys), { mode: 0o600 })
+  return keys
+}
+
+function webPushSender(keys: { publicKey: string; privateKey: string }, subject: string): PushFn {
+  webpush.setVapidDetails(subject, keys.publicKey, keys.privateKey)
+  return async (subscription, payload) => {
+    try {
+      await webpush.sendNotification(subscription as unknown as webpush.PushSubscription, JSON.stringify(payload), { TTL: 15 * 60, urgency: 'high' })
+      return 'ok'
+    } catch (e) {
+      const code = (e as { statusCode?: number }).statusCode
+      if (code === 404 || code === 410) return 'gone'
+      throw e
+    }
+  }
+}
+
+// ── bank account name check (Paystack "resolve account number") ────────────
+
+/** Returns the account holder's name, or null when the bank says the account doesn't exist. */
+export type ResolveAccountFn = (bank: string, accountNumber: string) => Promise<string | null>
+
+/** Our bank names → words that appear in Paystack's bank names. */
+const BANK_ALIASES: Record<string, string> = {
+  'opay': 'opay', 'moniepoint': 'moniepoint', 'palmpay': 'palmpay', 'kuda': 'kuda',
+  'uba': 'united bank for africa', 'gtbank': 'guaranty trust', 'first bank': 'first bank of nigeria',
+  'fcmb': 'first city monument', 'wema bank (alat)': 'wema', 'stanbic ibtc': 'stanbic',
+  'vfd microfinance bank': 'vfd', 'carbon': 'carbon', 'fairmoney': 'fairmoney',
+}
+
+const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim()
+
+export function matchBankCode(bank: string, list: { name: string; code: string }[]): string | null {
+  const want = norm(BANK_ALIASES[bank.trim().toLowerCase()] ?? bank)
+  if (!want) return null
+  const exact = list.find(b => norm(b.name) === want)
+  if (exact) return exact.code
+  const hit = list.find(b => norm(b.name).includes(want)) ?? list.find(b => want.includes(norm(b.name)))
+  return hit?.code ?? null
+}
+
+function paystackResolver(secret: string): ResolveAccountFn {
+  let banks: { name: string; code: string }[] | null = null
+  let banksAt = 0
+  const headers = { Authorization: `Bearer ${secret}` }
+  return async (bank, accountNumber) => {
+    if (!banks || Date.now() - banksAt > 24 * 3600_000) {
+      const r = await fetch('https://api.paystack.co/bank?country=nigeria&perPage=500', { headers })
+      if (!r.ok) throw new Error(`Bank list returned ${r.status}`)
+      banks = ((await r.json()) as { data: { name: string; code: string }[] }).data
+      banksAt = Date.now()
+    }
+    const code = matchBankCode(bank, banks)
+    if (!code) throw new HttpError(400, `We can't check ${bank} accounts yet. Type the name exactly as the bank shows it.`)
+    const r = await fetch(`https://api.paystack.co/bank/resolve?account_number=${accountNumber}&bank_code=${code}`, { headers })
+    if (r.status === 422 || r.status === 400) return null
+    if (!r.ok) throw new Error(`Account check returned ${r.status}`)
+    const body = await r.json() as { status: boolean; data?: { account_name?: string } }
+    return body.status && body.data?.account_name ? body.data.account_name : null
+  }
+}
+
 // ── API factory ─────────────────────────────────────────────────────────────
 
 export interface ApiOptions {
@@ -290,6 +377,13 @@ export interface ApiOptions {
   fetchExplorer?: (url: string) => Promise<unknown>
   /** For tests: replaces the call to CoinGecko. */
   fetchPrices?: (url: string) => Promise<unknown>
+  /** Web Push: sends order/chat alerts to phones even when Peetopee is closed. */
+  push?: PushFn | null
+  vapidPublicKey?: string
+  /** Bank account name check (Nigeria). Off when null. */
+  resolveAccount?: ResolveAccountFn | null
+  /** Minutes a trader has to pay after an order is placed (shown in the app). */
+  paymentWindowMin?: number
 }
 
 type Json = Record<string, unknown>
@@ -330,6 +424,19 @@ export function optionsFromEnv(db: Database, dbPath?: string): ApiOptions {
     escrowAddress: env.ESCROW_ADDRESS || DEFAULT_ESCROW,
     nairaAddress: env.NAIRA_ADDRESS || undefined,
     payoutMode: env.PAYOUT_MODE === 'simulate' ? 'simulate' : 'manual',
+    ...pushFromEnv(dbPath),
+    resolveAccount: env.PAYSTACK_SECRET_KEY ? paystackResolver(env.PAYSTACK_SECRET_KEY) : null,
+    paymentWindowMin: Number(env.PAYMENT_WINDOW_MIN) > 0 ? Number(env.PAYMENT_WINDOW_MIN) : 15,
+  }
+}
+
+function pushFromEnv(dbPath?: string): Pick<ApiOptions, 'push' | 'vapidPublicKey'> {
+  try {
+    const keys = loadVapidKeys(dbPath)
+    return { push: webPushSender(keys, process.env.VAPID_SUBJECT || 'mailto:support@peetopee.app'), vapidPublicKey: keys.publicKey }
+  } catch (e) {
+    console.error('[push] disabled:', e)
+    return { push: null }
   }
 }
 
@@ -429,6 +536,23 @@ export function migrate(db: Database) {
     CREATE TABLE IF NOT EXISTS config (
       key   TEXT PRIMARY KEY,
       value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS presence (
+      contact   TEXT PRIMARY KEY,
+      last_seen INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS push_subs (
+      endpoint   TEXT PRIMARY KEY,
+      contact    TEXT NOT NULL,
+      sub        TEXT NOT NULL,              -- the browser's PushSubscription JSON
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS push_subs_contact ON push_subs(contact);
+    CREATE TABLE IF NOT EXISTS trade_alerts (
+      trade_id TEXT NOT NULL,
+      event    TEXT NOT NULL,                -- order | fiat_sent | completed | disputed | late
+      sent_at  INTEGER NOT NULL,
+      PRIMARY KEY (trade_id, event)
     );
   `)
 
@@ -716,6 +840,7 @@ export function createApi(opts: ApiOptions) {
     if (existing) return { ok: true }
     db.query('INSERT INTO trade_details (trade_id, details_hash, details, created_at) VALUES (?,?,?,?)')
       .run(tradeId.toString(), hash, encrypt(dataKey, details), now())
+    if (trade.status === 0 && firstAlert(tradeId, 'order')) void pushToAddress(trade.trader, orderAlert(trade))
     return { ok: true }
   }
 
@@ -821,6 +946,12 @@ export function createApi(opts: ApiOptions) {
     if ((count?.n ?? 0) >= MAX_CHAT_PER_TRADE) throw new HttpError(429, 'This chat is full.')
     const res = db.query('INSERT INTO trade_chat (trade_id, role, author, body, created_at) VALUES (?,?,?,?,?)')
       .run(tradeId.toString(), role, contact, encrypt(dataKey, text), now())
+    void pushToAddress(role === 'seller' ? trade.trader : trade.seller, {
+      title: `Message from the ${role} · trade #${tradeId}`,
+      body: text.slice(0, 120),
+      url: `/#trade=${tradeId}`,
+      tag: `ptp-chat-${tradeId}`,
+    })
     return { ok: true, message: { id: Number(res.lastInsertRowid), role, text, createdAt: now() } }
   }
 
@@ -887,7 +1018,10 @@ export function createApi(opts: ApiOptions) {
   }
 
   function config() {
-    return { ok: true, nairaAddress: nairaAddress() || null, payoutMode: opts.payoutMode ?? 'manual' }
+    return {
+      ok: true, nairaAddress: nairaAddress() || null, payoutMode: opts.payoutMode ?? 'manual',
+      paymentWindowMin, bankNameCheck: !!opts.resolveAccount, pushAlerts: !!opts.push,
+    }
   }
 
   async function readPayout(contract: string, payoutId: bigint): Promise<OnchainPayout | null> {
@@ -1093,6 +1227,172 @@ export function createApi(opts: ApiOptions) {
     }
   }
 
+  // ── trader presence (online now) ──────────────────────────────────────────
+
+  const ONLINE_MS = 3 * 60_000
+
+  function postPresence(contact: string) {
+    db.query('INSERT INTO presence (contact, last_seen) VALUES (?,?) ON CONFLICT(contact) DO UPDATE SET last_seen = excluded.last_seen')
+      .run(contact, now())
+    return { ok: true, onlineForMs: ONLINE_MS }
+  }
+
+  function contactOfAddress(address: string): string | null {
+    const row = db.query<{ email: string }, string>(
+      'SELECT email FROM linked_wallets WHERE address = ? AND verified = 1 LIMIT 1').get(address.toLowerCase())
+    return row?.email ?? null
+  }
+
+  /** Public card for each trader address: ID check, @handle, photo and whether they're online. */
+  function traderCards(list: string) {
+    const addrs = list.split(',').map(a => a.trim().toLowerCase()).filter(a => ADDRESS_RE.test(a)).slice(0, 100)
+    const traders: Record<string, { verified: boolean; ptpId: string | null; displayName: string | null; avatarUrl: string; online: boolean; lastSeen: number | null }> = {}
+    for (const a of addrs) {
+      const contact = contactOfAddress(a)
+      const user = contact ? userByContact(contact) : null
+      const seen = contact ? db.query<{ last_seen: number }, string>('SELECT last_seen FROM presence WHERE contact = ?').get(contact) : null
+      const lastSeen = seen?.last_seen ?? null
+      traders[a] = {
+        verified: contact ? kycStatus(contact)?.status === 'approved' : false,
+        ptpId: user?.ptp_id ?? null,
+        displayName: user?.display_name ?? null,
+        avatarUrl: user?.avatar_url ?? '',
+        online: lastSeen !== null && now() - lastSeen < ONLINE_MS,
+        // rounded to the minute: enough for "seen 5 min ago", no finer tracking
+        lastSeen: lastSeen === null ? null : Math.floor(lastSeen / 60_000) * 60_000,
+      }
+    }
+    return { ok: true, traders }
+  }
+
+  // ── push alerts ───────────────────────────────────────────────────────────
+
+  function pushKey() {
+    return { ok: true, publicKey: opts.push && opts.vapidPublicKey ? opts.vapidPublicKey : null }
+  }
+
+  function pushSubscribe(contact: string, body: Json) {
+    if (!opts.push) throw new HttpError(503, 'Alerts are not set up on this server.')
+    const sub = body.subscription as Json | undefined
+    const endpoint = String(sub?.endpoint ?? '')
+    const keys = sub?.keys as Json | undefined
+    if (!/^https:\/\//.test(endpoint) || endpoint.length > 1000 || !keys?.p256dh || !keys?.auth) {
+      throw new HttpError(400, 'Invalid push subscription.')
+    }
+    const clean = { endpoint, keys: { p256dh: String(keys.p256dh), auth: String(keys.auth) } }
+    db.query(`INSERT INTO push_subs (endpoint, contact, sub, created_at) VALUES (?,?,?,?)
+              ON CONFLICT(endpoint) DO UPDATE SET contact = excluded.contact, sub = excluded.sub`)
+      .run(endpoint, contact, JSON.stringify(clean), now())
+    const n = db.query<{ n: number }, string>('SELECT count(*) AS n FROM push_subs WHERE contact = ?').get(contact)?.n ?? 0
+    if (n > 10) {
+      db.query(`DELETE FROM push_subs WHERE endpoint IN (SELECT endpoint FROM push_subs WHERE contact = ? ORDER BY created_at ASC LIMIT ?)`).run(contact, n - 10)
+    }
+    return { ok: true }
+  }
+
+  function pushUnsubscribe(contact: string, body: Json) {
+    db.query('DELETE FROM push_subs WHERE endpoint = ? AND contact = ?').run(String(body.endpoint ?? ''), contact)
+    return { ok: true }
+  }
+
+  /** Fire-and-forget: a failed push never fails the request that caused it. */
+  async function pushToContact(contact: string, payload: PushPayload) {
+    if (!opts.push) return 0
+    const subs = db.query<{ endpoint: string; sub: string }, string>('SELECT endpoint, sub FROM push_subs WHERE contact = ?').all(contact)
+    let sent = 0
+    await Promise.all(subs.map(async s => {
+      try {
+        const r = await opts.push!(JSON.parse(s.sub), payload)
+        if (r === 'gone') db.query('DELETE FROM push_subs WHERE endpoint = ?').run(s.endpoint)
+        else sent++
+      } catch (e) { console.error('[push]', e) }
+    }))
+    return sent
+  }
+
+  async function pushToAddress(address: string, payload: PushPayload) {
+    const contact = contactOfAddress(address)
+    return contact ? pushToContact(contact, payload) : 0
+  }
+
+  /** Records that an alert went out; false if it already had. */
+  function firstAlert(tradeId: bigint, event: string) {
+    const r = db.query('INSERT OR IGNORE INTO trade_alerts (trade_id, event, sent_at) VALUES (?,?,?)').run(tradeId.toString(), event, now())
+    return r.changes > 0
+  }
+
+  const paymentWindowMin = opts.paymentWindowMin ?? 15
+
+  function money(raw: bigint | undefined, digits = 2) {
+    if (raw === undefined) return ''
+    return (Number(raw) / 1e6).toLocaleString('en-US', { maximumFractionDigits: digits })
+  }
+
+  function orderAlert(trade: OnchainTrade): PushPayload {
+    const local = trade.localAmount ? money(trade.localAmount, 0) : ''
+    return {
+      title: `New order: pay ${local ? local + ' ' : ''}within ${paymentWindowMin} min`,
+      body: `Trade #${trade.tradeId}: ${money(trade.usdcAmount)} USDC is locked in escrow for you. Open Peetopee to see the bank details and pay.`,
+      url: `/#trade=${trade.tradeId}`,
+      tag: `ptp-order-${trade.tradeId}`,
+    }
+  }
+
+  /**
+   * The app calls this right after it changes a trade on-chain. The server reads the trade
+   * itself (the caller's word isn't trusted) and alerts the other side once per event.
+   */
+  async function tradeNudge(contact: string, body: Json) {
+    let tradeId: bigint
+    try { tradeId = BigInt(String(body.tradeId)) } catch { throw new HttpError(400, 'Invalid trade.') }
+    const trade = await readTrade(tradeId)
+    if (!trade) throw new HttpError(404, 'Trade not found.')
+    const role = roleIn(contact, trade)
+    if (!role) throw new HttpError(403, 'Only the seller and trader can update this trade.')
+    const id = trade.tradeId
+    const url = `/#trade=${id}`
+    let event: string | null = null
+    let to = ''
+    let payload: PushPayload | null = null
+    if (trade.status === 1) {
+      event = 'fiat_sent'; to = trade.seller
+      payload = { title: 'Trader says they paid you', body: `Trade #${id}: check your bank app, then tap "I received it" to release the USDC.`, url, tag: `ptp-trade-${id}` }
+    } else if (trade.status === 2 || trade.status === 5) {
+      event = 'completed'; to = trade.trader
+      payload = { title: 'USDC released to you', body: `Trade #${id} is complete: ${money(trade.usdcAmount)} USDC (minus the fee) is in your Funds.`, url, tag: `ptp-trade-${id}` }
+    } else if (trade.status === 3) {
+      event = 'disputed'; to = role === 'seller' ? trade.trader : trade.seller
+      payload = { title: 'A trade is in dispute', body: `Trade #${id}: add your proof of payment so it can be resolved quickly.`, url, tag: `ptp-trade-${id}` }
+    } else if (trade.status === 0 && body.event === 'late' && role === 'seller'
+      && trade.createdAt && now() / 1000 > trade.createdAt + paymentWindowMin * 60) {
+      event = 'late'; to = trade.trader
+      payload = { title: `You're late on trade #${id}`, body: `The seller is still waiting for ${money(trade.localAmount, 0)}. Pay now or the seller can ask for a refund.`, url, tag: `ptp-trade-${id}` }
+    }
+    if (!event || !payload) return { ok: true, sent: 0 }
+    if (!firstAlert(id, event)) return { ok: true, sent: 0 }
+    return { ok: true, sent: await pushToAddress(to, payload) }
+  }
+
+  // ── bank account name check ───────────────────────────────────────────────
+
+  async function resolveBank(contact: string, body: Json, ip: string) {
+    const bank = String(body.bank ?? '').trim().slice(0, 80)
+    const accountNumber = String(body.accountNumber ?? '').trim()
+    const country = String(body.countryCode ?? 'NG').toUpperCase()
+    if (!opts.resolveAccount || country !== 'NG') return { ok: true, available: false }
+    if (!bank || !/^\d{10}$/.test(accountNumber)) throw new HttpError(400, 'Enter the bank and the 10-digit account number.')
+    rateLimitIp(`bank:${contact}:${ip}`, 20, 10 * 60_000)
+    try {
+      const name = await opts.resolveAccount(bank, accountNumber)
+      if (!name) throw new HttpError(404, `No ${bank} account with that number. Check the number and the bank.`)
+      return { ok: true, available: true, accountName: name }
+    } catch (e) {
+      if (e instanceof HttpError) throw e
+      console.error('[bank]', e)
+      return { ok: true, available: false }
+    }
+  }
+
   // ── router ────────────────────────────────────────────────────────────────
 
   async function readBody(req: Request): Promise<Json> {
@@ -1121,6 +1421,8 @@ export function createApi(opts: ApiOptions) {
 
       if (m === 'GET' && route === '/lookup') return json(lookup(url.searchParams.get('q') ?? ''))
       if (m === 'GET' && route === '/kyc/verified') return json(verifiedAddresses(url.searchParams.get('addresses') ?? ''))
+      if (m === 'GET' && route === '/traders') return json(traderCards(url.searchParams.get('addresses') ?? ''))
+      if (m === 'GET' && route === '/push/key') return json(pushKey())
 
       if (m === 'GET' && route === '/me') return json(me(sessionContact(req)))
       if (m === 'POST' && route === '/register') return json(register(sessionContact(req), await readBody(req)))
@@ -1140,6 +1442,11 @@ export function createApi(opts: ApiOptions) {
       if (m === 'POST' && payoutMatch) { requireAdmin(req); return json(adminUpdatePayout(payoutMatch[1], await readBody(req))) }
       if (m === 'POST' && route === '/trade-chat') return json(await postChat(sessionContact(req), await readBody(req), ip))
       if (m === 'GET' && route === '/trade-chat') return json(await listChat(sessionContact(req), url.searchParams.get('tradeId') ?? '', url.searchParams.get('after') ?? '0'))
+      if (m === 'POST' && route === '/presence') return json(postPresence(sessionContact(req)))
+      if (m === 'POST' && route === '/push/subscribe') return json(pushSubscribe(sessionContact(req), await readBody(req)))
+      if (m === 'POST' && route === '/push/unsubscribe') return json(pushUnsubscribe(sessionContact(req), await readBody(req)))
+      if (m === 'POST' && route === '/trade-nudge') return json(await tradeNudge(sessionContact(req), await readBody(req)))
+      if (m === 'POST' && route === '/bank/resolve') return json(await resolveBank(sessionContact(req), await readBody(req), ip))
       if (m === 'GET' && route === '/admin/dispute') { requireAdmin(req); return json(await adminDispute(url.searchParams.get('tradeId') ?? '')) }
 
       const adminMatch = route.match(/^\/admin\/kyc(?:\/(\d+))?$/)

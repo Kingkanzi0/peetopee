@@ -107,6 +107,9 @@ creation, correct country lists and rating counts. Tests: `contracts/test/Peetop
 | `DB_PATH`, `ARC_RPC_URL`, `ESCROW_ADDRESS` | Storage / chain settings |
 | `NAIRA_ADDRESS` | Naira account contract (also settable from `#admin → Naira`) |
 | `PAYOUT_MODE` | `simulate` (testnet: payouts marked paid at once) or `manual` (operator pays them) |
+| `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | Web Push keys for alerts when the app is closed (auto-generated next to the DB if unset; set them on Render so phones stay subscribed across deploys) |
+| `PAYSTACK_SECRET_KEY` | Turns on the Nigerian account name check in "Send to bank" (Paystack resolve account) |
+| `PAYMENT_WINDOW_MIN` | Minutes a trader has to pay after an order (default 15) |
 
 Server tests: `cd server && bun install && bun test`
 
@@ -133,6 +136,22 @@ Server tests: `cd server && bun install && bun test`
 - `src/contracts/peetopee.ts` — contract address, ABI, types, helpers
 - `contracts/PeetopeeEscrow.sol` — escrow contract
 - `contracts/test/PeetopeeEscrow.t.sol` — 101 Foundry tests
+
+## Real-time trading (since PR "realtime-traders")
+
+- **Market = real traders only.** `src/hooks/useMarketTraders.ts` reads traders from the escrow contract and their
+  public card from `GET /traders` (ID verified, @handle, photo, online). No demo data anywhere.
+- **Online status.** Registered traders ping `POST /presence` every minute while the app is open (`usePresence`);
+  "Online now" = seen in the last 3 minutes. "Send to bank" auto-matches the best *online* trader first.
+- **Alerts when the app is closed (Web Push).** The browser subscribes via `/push/key` + `/push/subscribe`
+  (`subscribePush()` in `src/notify/notify.ts`, handler in `public/sw.js`). The server pushes: new order to the
+  trader (when the seller uploads bank details), chat messages, and trade changes the app reports with
+  `POST /trade-nudge` (the server reads the trade on-chain itself; each event is sent once).
+- **Payment window.** Trades show a live countdown (`PAYMENT_WINDOW_MIN`, default 15). After it, the seller can
+  remind the trader or "Ask for a refund" (opens a dispute; the admin refunds). The contract's own 24h
+  `cancelTrade` still works. A mainnet contract should enforce the short window on-chain.
+- **Account name check.** `POST /bank/resolve` (Paystack) fills and locks the account holder's name in
+  "Send to bank"; the trader sees "(checked with the bank)" in the details.
 
 ## Trade Flow
 

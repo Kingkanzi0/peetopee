@@ -166,6 +166,50 @@ export async function apiVerifiedAddresses(addresses: string[]): Promise<Record<
   return res.verified
 }
 
+// ── traders: public cards and online status ─────────────────────────────────
+
+export interface TraderCard {
+  verified: boolean
+  ptpId: string | null
+  displayName: string | null
+  avatarUrl: string
+  online: boolean
+  lastSeen: number | null
+}
+
+export async function apiTraderCards(addresses: string[]): Promise<Record<string, TraderCard>> {
+  if (addresses.length === 0) return {}
+  const res = await request<{ traders: Record<string, TraderCard> }>(
+    'GET', `/traders?addresses=${addresses.map(a => a.toLowerCase()).join(',')}`)
+  return res.traders
+}
+
+/** "I'm here" — keeps a trader shown as online for a few minutes. */
+export async function apiPresence() {
+  await request('POST', '/presence', {}, true)
+}
+
+// ── alerts and trade updates ────────────────────────────────────────────────
+
+export async function apiPushKey(): Promise<string | null> {
+  return (await request<{ publicKey: string | null }>('GET', '/push/key')).publicKey
+}
+
+export async function apiPushSubscribe(subscription: PushSubscriptionJSON) {
+  await request('POST', '/push/subscribe', { subscription }, true)
+}
+
+/** After changing a trade on-chain: the server checks the chain and alerts the other side. */
+export async function apiTradeNudge(tradeId: bigint, event?: 'late') {
+  try { await request('POST', '/trade-nudge', { tradeId: tradeId.toString(), event }, true) } catch { /* alerts are best effort */ }
+}
+
+// ── bank account name check ─────────────────────────────────────────────────
+
+export async function apiResolveBank(bank: string, accountNumber: string, countryCode: string) {
+  return request<{ available: boolean; accountName?: string }>('POST', '/bank/resolve', { bank, accountNumber, countryCode }, true)
+}
+
 // ── trade bank details ──────────────────────────────────────────────────────
 
 export async function apiPostTradeDetails(tradeId: bigint, details: string) {
@@ -222,6 +266,11 @@ export interface ServerConfig {
   nairaAddress: string | null
   /** simulate = testnet (payouts are marked paid at once), manual = an operator pays them. */
   payoutMode: 'simulate' | 'manual'
+  /** Minutes a trader has to pay after an order is placed. */
+  paymentWindowMin?: number
+  /** The server can look up a Nigerian account holder's name. */
+  bankNameCheck?: boolean
+  pushAlerts?: boolean
 }
 
 export function apiConfig() {

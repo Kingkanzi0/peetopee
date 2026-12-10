@@ -8,14 +8,15 @@
  * and only then is the USDC released.
  */
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { useReadContract, useReadContracts } from 'wagmi'
 import { formatUnits } from 'viem'
-import { ArrowLeft, Building2, ChevronRight, Loader2, ShieldCheck, Info } from 'lucide-react'
+import { ArrowLeft, Building2, ChevronRight, Loader2, ShieldCheck, Info, CheckCircle2, Timer } from 'lucide-react'
 import {
-  PEETOPEE_ESCROW, ARC_TESTNET_CHAIN_ID, COUNTRIES, getCountryByCode, formatRate, IS_ESCROW_V2,
+  COUNTRIES, getCountryByCode, formatRate,
   type CountryDef, type TraderProfile,
 } from '../contracts/peetopee'
-import { apiVerifiedAddresses } from '../auth/ptpApi'
+import { apiResolveBank } from '../auth/ptpApi'
+import { useMarketTraders, traderName, type MarketTrader } from '../hooks/useMarketTraders'
+import { useServerConfig } from '../hooks/useServerConfig'
 import { bankRulesFor, formatBankDetails } from '../payments/banks'
 import { SellFlow } from './SellFlow'
 
@@ -41,7 +42,7 @@ function usdcFor(localScaled: bigint, rate: bigint): bigint {
   return (localScaled * SCALE + rate - 1n) / rate // round up so the recipient never gets less
 }
 
-interface Quote { trader: TraderProfile; usdc: bigint }
+interface Quote { trader: TraderProfile; market: MarketTrader; usdc: bigint }
 
 export function PayBankScreen({ initialCountry, onBack, onTradeCreated, onAddFunds }: Props) {
   const [country, setCountry] = useState<CountryDef>(initialCountry ?? getCountryByCode('NG')!)
@@ -54,58 +55,47 @@ export function PayBankScreen({ initialCountry, onBack, onTradeCreated, onAddFun
   const [chosen, setChosen] = useState<string | null>(null) // trader address
   const [proceed, setProceed] = useState(false)
 
-  // Traders in this country → their profiles → which are ID-verified.
-  const { data: traderAddrs, isLoading: loadingList } = useReadContract({
-    ...PEETOPEE_ESCROW,
-    functionName: 'getTradersByCountry',
-    args: [country.code],
-    chainId: ARC_TESTNET_CHAIN_ID,
-  })
-  const addrs = (traderAddrs as string[] | undefined) ?? []
-  const { data: profileResults, isLoading: loadingProfiles } = useReadContracts({
-    contracts: addrs.map(a => ({
-      ...PEETOPEE_ESCROW,
-      functionName: 'getTraderProfile',
-      args: [a as `0x${string}`],
-      chainId: ARC_TESTNET_CHAIN_ID,
-    })),
-    query: { enabled: addrs.length > 0 },
-  })
-  // V2: traders need a deposit of at least minTraderBond to take trades
-  const { data: minBondRaw } = useReadContract({
-    ...PEETOPEE_ESCROW, functionName: 'minTraderBond', chainId: ARC_TESTNET_CHAIN_ID, query: { enabled: IS_ESCROW_V2 },
-  })
-  const minBond = (minBondRaw as bigint | undefined) ?? 0n
-  const [verified, setVerified] = useState<Record<string, boolean> | null>(null)
-  const addrKey = addrs.join(',')
-  useEffect(() => {
-    setVerified(null)
-    if (!addrKey) { setVerified({}); return }
-    let alive = true
-    apiVerifiedAddresses(addrKey.split(','))
-      .then(v => { if (alive) setVerified(v) })
-      .catch(() => { if (alive) setVerified({}) })
-    return () => { alive = false }
-  }, [addrKey])
+  // Ready traders in this country (ID-verified, deposit locked), online ones first.
+  const { byCountry, loading: loadingTraders } = useMarketTraders([country.code])
+  const market = useMemo(() => (byCountry[country.code] ?? []).filter(t => t.ready), [byCountry, country.code])
+  const traders: TraderProfile[] = useMemo(() => market.map(t => t.profile), [market])
+  const cfg = useServerConfig()
+  const windowMin = cfg?.paymentWindowMin ?? 15
 
-  const traders: TraderProfile[] = useMemo(() => (profileResults ?? [])
-    .map(r => r.result as TraderProfile | undefined)
-    .filter((p): p is TraderProfile => !!p && p.isActive && p.countryCode === country.code
-      && !!verified?.[p.traderAddr.toLowerCase()]
-      && (!IS_ESCROW_V2 || (p.bond ?? 0n) >= minBond)),
-  [profileResults, verified, country.code, minBond])
+  // Account name check: the bank's own name for the account, when the server can look it up.
+  type NameCheck = { state: 'idle' | 'checking' | 'ok' | 'notfound' | 'off'; name?: string; error?: string }
+  const checkKey = cfg?.bankNameCheck && country.code === 'NG' && bank && /^\d{10}$/.test(accountNumber) ? `${bank}|${accountNumber}` : null
+  const [nameResult, setNameResult] = useState<NameCheck & { key: string } | null>(null)
+  const nameCheck: NameCheck = !checkKey ? { state: 'idle' } : nameResult?.key === checkKey ? nameResult : { state: 'checking' }
+  useEffect(() => {
+    if (!checkKey) return
+    let alive = true
+    const [b, acct] = checkKey.split('|')
+    const t = setTimeout(() => {
+      apiResolveBank(b, acct, 'NG')
+        .then(r => {
+          if (!alive) return
+          if (r.available && r.accountName) { setNameResult({ key: checkKey, state: 'ok', name: r.accountName }); setAccountName(r.accountName) }
+          else setNameResult({ key: checkKey, state: 'off' })
+        })
+        .catch(e => { if (alive) setNameResult({ key: checkKey, state: 'notfound', error: e instanceof Error ? e.message : 'Account not found.' }) })
+    }, 400)
+    return () => { alive = false; clearTimeout(t) }
+  }, [checkKey])
 
   const localScaled = parseLocal(localAmount)
-  const quotes: Quote[] = useMemo(() => traders
-    .map(t => ({ trader: t, usdc: usdcFor(localScaled, t.exchangeRate) }))
+  // Auto-match: online traders first (they can pay within the window), then the cheapest.
+  const quotes: Quote[] = useMemo(() => market
+    .map(t => ({ trader: t.profile, market: t, usdc: usdcFor(localScaled, t.profile.exchangeRate) }))
     .filter(q => q.usdc > 0n && q.usdc >= q.trader.minOrderUsdc && q.usdc <= q.trader.maxOrderUsdc)
-    .sort((a, b) => (a.usdc < b.usdc ? -1 : a.usdc > b.usdc ? 1 : 0)),
-  [traders, localScaled])
+    .sort((a, b) => Number(b.market.online) - Number(a.market.online) || (a.usdc < b.usdc ? -1 : a.usdc > b.usdc ? 1 : 0)),
+  [market, localScaled])
   const selected = quotes.find(q => q.trader.traderAddr === chosen) ?? quotes[0]
 
   const accountOk = rules.accountPattern ? rules.accountPattern.test(accountNumber) : accountNumber.trim().length >= 5
   const formOk = bank.trim() && accountOk && accountName.trim().length >= 3 && localScaled > 0n
-  const loading = loadingList || loadingProfiles || verified === null
+    && nameCheck.state !== 'checking' && nameCheck.state !== 'notfound'
+  const loading = loadingTraders && market.length === 0
   const input = 'w-full rounded-xl px-3 py-2.5 outline-none'
   const inputStyle = { background: 'var(--surface-muted)', border: '1px solid var(--border)', color: 'var(--ink)', fontSize: 16 }
 
@@ -119,7 +109,10 @@ export function PayBankScreen({ initialCountry, onBack, onTradeCreated, onAddFun
         onAddFunds={onAddFunds}
         prefill={{
           amount: formatUnits(selected.usdc, 6),
-          bankDetails: formatBankDetails({ bank, accountNumber, accountName, note }),
+          bankDetails: formatBankDetails({
+            bank, accountNumber, note,
+            accountName: nameCheck.state === 'ok' ? `${accountName} (checked with the bank)` : accountName,
+          }),
         }}
       />
     )
@@ -180,9 +173,25 @@ export function PayBankScreen({ initialCountry, onBack, onTradeCreated, onAddFun
         </Field>
 
         <Field label="Account name">
-          <input value={accountName} onChange={e => setAccountName(e.target.value)} placeholder="Name on the account"
-            className={input} style={inputStyle} autoCapitalize="words" />
-          <p className="mt-1 text-xs" style={{ color: 'var(--subtle)' }}>The trader checks this name before sending, so make sure it matches the bank.</p>
+          {nameCheck.state === 'ok' ? (
+            <div className="rounded-xl px-3 py-2.5 flex items-center gap-2" style={{ background: 'rgba(26,128,71,0.08)', border: '1px solid rgba(26,128,71,0.25)' }}>
+              <CheckCircle2 className="size-4 shrink-0" style={{ color: 'var(--success)' }} />
+              <span className="text-sm font-semibold" style={{ color: 'var(--ink)' }}>{nameCheck.name}</span>
+              <span className="ml-auto text-[11px]" style={{ color: 'var(--success)' }}>Checked with {bank}</span>
+            </div>
+          ) : (
+            <>
+              <input value={accountName} onChange={e => setAccountName(e.target.value)} placeholder="Name on the account"
+                className={input} style={inputStyle} autoCapitalize="words" disabled={nameCheck.state === 'checking'} />
+              {nameCheck.state === 'checking' && (
+                <p className="mt-1 text-xs flex items-center gap-1" style={{ color: 'var(--muted)' }}><Loader2 className="size-3 animate-spin" /> Checking the name with {bank}…</p>
+              )}
+              {nameCheck.state === 'notfound' && <p className="mt-1 text-xs" style={{ color: 'var(--danger)' }}>{nameCheck.error}</p>}
+              {(nameCheck.state === 'idle' || nameCheck.state === 'off') && (
+                <p className="mt-1 text-xs" style={{ color: 'var(--subtle)' }}>The trader checks this name before sending, so make sure it matches the bank.</p>
+              )}
+            </>
+          )}
         </Field>
 
         <Field label={`Amount they receive (${country.currency})`}>
@@ -223,7 +232,7 @@ export function PayBankScreen({ initialCountry, onBack, onTradeCreated, onAddFun
         ) : (
           <div className="space-y-2">
             <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--subtle)' }}>
-              {quotes.length > 1 ? 'Choose a trader (best rate first)' : 'Trader'}
+              {quotes.length > 1 ? 'Matched trader (or choose another)' : 'Matched trader'}
             </div>
             {quotes.slice(0, 4).map((q, i) => {
               const isSel = q.trader.traderAddr === selected?.trader.traderAddr
@@ -233,12 +242,13 @@ export function PayBankScreen({ initialCountry, onBack, onTradeCreated, onAddFun
                   style={{ background: 'var(--surface-strong)', border: `1.5px solid ${isSel ? 'var(--accent)' : 'var(--border)'}` }}>
                   <div className="flex-1 min-w-0">
                     <div className="text-sm font-semibold flex items-center gap-1.5" style={{ color: 'var(--ink)' }}>
-                      {q.trader.traderAddr.slice(0, 6)}…{q.trader.traderAddr.slice(-4)}
-                      <ShieldCheck className="size-3.5" style={{ color: 'var(--success)' }} />
-                      {i === 0 && <span className="text-[10px] rounded px-1.5 py-0.5 font-bold" style={{ background: 'rgba(26,128,71,0.1)', color: 'var(--success)' }}>BEST RATE</span>}
+                      <span className="size-2 rounded-full shrink-0" style={{ background: q.market.online ? '#16a34a' : '#9ca3af' }} />
+                      <span className="truncate">{traderName(q.market)}</span>
+                      <ShieldCheck className="size-3.5 shrink-0" style={{ color: 'var(--success)' }} />
+                      {i === 0 && <span className="text-[10px] rounded px-1.5 py-0.5 font-bold shrink-0" style={{ background: 'rgba(26,128,71,0.1)', color: 'var(--success)' }}>{q.market.online ? 'ONLINE · BEST MATCH' : 'BEST RATE'}</span>}
                     </div>
                     <div className="text-xs truncate" style={{ color: 'var(--muted)' }}>
-                      {formatRate(q.trader.exchangeRate, q.trader.currencyCode)} per USDC · {q.trader.completedTrades.toString()} trades
+                      {q.market.online ? 'Online now' : 'Offline'} · {formatRate(q.trader.exchangeRate, q.trader.currencyCode)} per USDC · {q.trader.completedTrades.toString()} trades
                     </div>
                   </div>
                   <div className="text-right shrink-0">
@@ -250,6 +260,10 @@ export function PayBankScreen({ initialCountry, onBack, onTradeCreated, onAddFun
                 </button>
               )
             })}
+            <p className="flex items-center gap-1.5 pt-1 text-xs" style={{ color: 'var(--muted)' }}>
+              <Timer className="size-3.5 shrink-0" />
+              The trader is alerted at once and has {windowMin} minutes to pay. If they don't, you can ask for a refund.
+            </p>
           </div>
         )}
       </div>
